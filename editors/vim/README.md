@@ -8,7 +8,7 @@ One runtime package for both editors:
 - Background check/build commands with compiler errors and warnings in quickfix.
 - Project discovery, profile selection and readable module/signal inspection.
 - Buffer formatting with the shared Slip formatter; optional UltiSnips snippets.
-- Neovim native LSP: port completion, definitions, hover, symbols and diagnostics.
+- Neovim native LSP: port completion, definitions, references, hover, symbols, quick fixes and diagnostics.
 - Automatic server registration for Vim users with
   [vim-lsp](https://github.com/prabirshrestha/vim-lsp#registering-servers).
 
@@ -131,6 +131,7 @@ for definitions. Example optional maps inside `setup()`:
 ```lua
 on_attach = function(_, buffer)
   vim.keymap.set('n', 'gd', vim.lsp.buf.definition, { buffer = buffer })
+  vim.keymap.set('n', 'gr', vim.lsp.buf.references, { buffer = buffer })
   vim.keymap.set('n', 'K', vim.lsp.buf.hover, { buffer = buffer })
   vim.keymap.set('n', '<leader>ss', vim.lsp.buf.document_symbol, { buffer = buffer })
   vim.keymap.set('n', '<leader>sf', function()
@@ -156,8 +157,16 @@ commands still work.
 The LSP server reports diagnostics on open/save, clears them after edits and
 checks configured projects on disk. Completion reads current buffer text, so
 partially written instances still offer ports, including reflected external SV
-modules. Project checks use saved sources. Rename, references and code actions
-are not implemented by the server.
+modules. Project checks use saved sources. Rename is not implemented by the
+server.
+
+**Find References** lists a signal's declaration together with every driver and
+use inside its module (the editor's "include declaration" choice is honoured).
+**Code Action** / **Quick Fix** on a `W_IMPLICIT` diagnostic applies the
+compiler's spelling suggestion when one exists, and any `W_*` warning can be
+waived by inserting `// slip: waive CODE -- reason` above the line. Replace the
+`TODO: reason` placeholder with your justification. **Go to Definition** also
+works on `include` paths and top-level `typedef`, `bundle` and `defun` names.
 
 If UltiSnips is installed, snippets `module`, `seq`, `comb`, `genfor` and `inst`
 are available. `genfor` emits the required literal backticks for compile-time

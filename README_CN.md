@@ -285,8 +285,10 @@ child u1 {
 
 ## RTL 功能扩展
 
-支持拼接赋值、`+:` / `-:` 取片、多维非压缩数组、下降沿时钟、枚举与 packed 结构体、
-按实例参数特化、按需 IP 反射、带主从角色的总线分组、可综合函数及编译时/运行时断言。
+支持拼接赋值、`+:` / `-:` 取片、多维非压缩数组（可写 `[FIRST:LAST]` 或 `[4]` 这样的长度形式）、
+同或/归约运算符（`~^`、`^~`、`~&`、`~|`）、`` `else `if `` 链式元编程条件、下降沿时钟、
+枚举与 packed 结构体、按实例参数特化、按需 IP 反射、带主从角色的总线分组、可综合函数及
+编译时/运行时断言。
 完整语法、边界及组合示例见 [RTL 功能说明](docs/rtl-features.md) 和
 [功能示例项目](examples/features/slip.conf)。
 
@@ -340,6 +342,9 @@ LSP 和格式化需要 Python 3.10+。PDF 用户手册及 `SHA256SUMS.txt` 可�
 ## 使用方法
 
 ### 项目配置
+
+`slip init [DIR]` 会生成起始项目（`slip.conf`、`rtl/top.slip` 和空的 `ip/`），
+目录中已有上述文件时拒绝覆盖。
 
 在项目目录保存 `slip.conf`，即可使用 `slip build`、`slip check` 或 `slip inspect`：
 
@@ -408,6 +413,8 @@ slip check -f ip.f design.slip            # 含 filelist
 slip inspect design.slip                 # 查看端口方向、位宽、信号和实例连接
 slip inspect -f ip.f design.slip          # 包含外部 IP
 slip inspect --format=json design.slip   # 结构化结果写到 stdout
+slip inspect --format=dot design.slip     # 模块层次输出为 Graphviz 有向图
+slip inspect --format=mermaid design.slip # 同样的层次输出为 Mermaid 流程图
 ```
 
 `inspect` 执行与 `check` 相同的完整设计校验，不写出 SV 文件。结果按模块名排序，
@@ -416,6 +423,9 @@ slip inspect --format=json design.slip   # 结构化结果写到 stdout
 JSON 包含信号的 `type` 和分组的 `bundles`；logic/bit 单比特信号的 `width` 为空字符串，
 自定义类型和 int 的大小由 SV 类型决定。未连接端口的 `signal` 为空字符串，
 有意悬空端口的 `signal` 为 `_`。诊断始终写到 stderr，可组合 `--diagnostics=json`。
+
+`--format=dot` 和 `--format=mermaid` 改为绘制实例层次：每个模块一个节点，外部 IP 用
+虚线节点，边标签包含实例名和参数覆盖。
 
 ### 诊断
 
@@ -434,6 +444,8 @@ JSON 包含信号的 `type` 和分组的 `bundles`；logic/bit 单比特信号�
 - `W_LATCH`：`comb` 中赋值不完整，可能推断出锁存器；优先在块开头给出默认值。
 - `W_REGEX_UNUSED`：正则连接规则未连接任何端口，包括被显式连接或前面的规则覆盖。
 - `W_UNCONNECTED`：实例端口遗漏连接；有意悬空可写 `.port(_)`。
+
+`slip --list-warnings` 会列出上述警告码及其说明。
 
 未驱动和锁存器检查由 slang 对展开后的设计进行数据流分析，识别完整 `case`、
 部分位赋值、循环、初始化和实例驱动。仅报告 Slip 生成模块中的分析警告，外部

@@ -434,17 +434,27 @@ std::string Functions::replacement(std::string_view source, const std::vector<st
                 std::string name(value.substr(begin, i - begin));
                 if (name.empty() || i == value.size() || value[i] != '(') throw Error({}, "E_REGEX", "malformed replacement function");
                 auto arg_start = ++i; unsigned parentheses = 1;
+                char quote = 0;
                 std::vector<Value> args;
                 while (i < value.size() && parentheses) {
+                    if (quote) {
+                        if (value[i] == '\\' && i + 1 < value.size()) { i += 2; continue; }
+                        if (value[i] == quote) quote = 0;
+                        ++i; continue;
+                    }
+                    if (value[i] == '"' || value[i] == '\'') { quote = value[i]; ++i; continue; }
                     if (value[i] == '(') ++parentheses;
                     if (value[i] == ')') --parentheses;
                     if ((value[i] == ',' && parentheses == 1) || !parentheses) {
                         auto raw = trim(value.substr(arg_start, i - arg_start));
+                        if (raw.size() >= 2 && ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\'')))
+                            raw = unquote(raw);
                         if (!raw.empty() || !args.empty() || value[i] == ',') args.emplace_back(Captured{expand(raw, depth + 1)});
                         arg_start = i + 1;
                     }
                     ++i;
                 }
+                if (quote) throw Error({}, "E_REGEX", "unterminated quote in replacement function");
                 if (parentheses) throw Error({}, "E_REGEX", "unbalanced replacement parentheses");
                 result += text(call(name, args, depth + 1, {}));
             } else result += value[i++];

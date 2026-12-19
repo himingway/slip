@@ -30,8 +30,16 @@ std::string packed_dimensions(const slang::syntax::DataTypeSyntax* type) {
     if (!type) return {};
     std::string result;
     std::string text = type->toString();
-    static const std::regex brackets(R"(\[[^\]]*\])");
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), brackets); it != std::sregex_iterator(); ++it) result += it->str();
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '[') continue;
+        std::size_t depth = 0, j = i;
+        while (j < text.size()) {
+            if (text[j] == '[') ++depth;
+            else if (text[j] == ']' && --depth == 0) break;
+            ++j;
+        }
+        if (j < text.size()) { result.append(text, i, j - i + 1); i = j; }
+    }
     return result;
 }
 } // namespace
@@ -201,14 +209,31 @@ const NativeInterface& Backend::reflect_native(const std::string& name, Location
         throw Error(loc, "E_INTERFACE", "nested interface constructor ports are not supported: " + name + "." + port.name);
     const slang::ast::DefinitionSymbol* definition = nullptr;
     for (auto candidate : impl->reflection->getDefinitions()) if (candidate->name == name && candidate->kind == slang::ast::SymbolKind::Definition) { definition = &candidate->as<slang::ast::DefinitionSymbol>(); break; }
+    if (!definition) throw Error(loc, "E_INTERFACE", "cannot resolve SV interface definition '" + name + "'");
     const auto& body = slang::ast::InstanceSymbol::createDefault(*impl->reflection, *definition).body;
     for (const auto& member : body.members()) {
         if (member.kind == slang::ast::SymbolKind::Variable || member.kind == slang::ast::SymbolKind::Net) {
             InterfacePort field; field.name = std::string(member.name);
-            field.is_signed = member.as<slang::ast::ValueSymbol>().getType().isSigned();
-            const auto* declared = member.getDeclaredType();
-            field.width = packed_dimensions(declared->getTypeSyntax());
-            if (auto dims = declared->getDimensionSyntax()) for (auto dim : *dims) field.array += trim(dim->toString());
+            const auto& member_type = member.as<slang::ast::ValueSymbol>().getType();
+            field.is_signed = member_type.isSigned();
+            if (const auto* declared = member.getDeclaredType()) {
+                field.width = packed_dimensions(declared->getTypeSyntax());
+                if (const auto syntax = declared->getTypeSyntax()) {
+                    const auto text = trim(syntax->toString());
+                    const auto first = text.substr(0, text.find_first_of(" [\t\n"));
+                    static const std::set<std::string> builtins = {"logic", "bit", "reg", "wire", "int", "integer", "byte", "shortint", "longint", "time", "signed", "unsigned"};
+                    field.typed = !first.empty() && !builtins.contains(first);
+                    if (syntax->kind == slang::syntax::SyntaxKind::NamedType)
+                        field.type = trim(syntax->as<slang::syntax::NamedTypeSyntax>().name->toString());
+                    else if (field.typed) {
+                        field.type = text;
+                        field.width.clear();
+                    }
+                }
+                if (auto dims = declared->getDimensionSyntax()) for (auto dim : *dims) field.array += trim(dim->toString());
+            }
+            if (!field.typed && field.width.empty() && member_type.getBitWidth() > 1 && field.array.empty())
+                field.width = "[" + std::to_string(member_type.getBitWidth() - 1) + ":0]";
             result.fields.push_back(std::move(field));
         } else if (member.kind == slang::ast::SymbolKind::Modport) {
             auto& fields = result.modports[std::string(member.name)];

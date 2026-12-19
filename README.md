@@ -289,7 +289,9 @@ child u1 {
 ## Extended RTL features
 
 Slip supports concatenated assignments, indexed part selects, multidimensional
-unpacked arrays, falling-edge clocks, enums, packed structs, instance-specific
+unpacked arrays (written as `[FIRST:LAST]` or as a size such as `[4]`), XNOR and
+reduction operators (`~^`, `^~`, `~&`, `~|`), chained `` `else `if `` metaprogram
+conditionals, falling-edge clocks, enums, packed structs, instance-specific
 module specialization, lazy IP reflection, master/slave signal bundles,
 synthesizable functions and static/runtime assertions. See the
 [feature guide](docs/rtl-features.md) and [combined example](examples/features/slip.conf).
@@ -346,6 +348,9 @@ formatting. The PDF manual and `SHA256SUMS.txt` are separate release assets.
 ## Usage
 
 ### Project configuration
+
+`slip init [DIR]` creates a starter project (`slip.conf`, `rtl/top.slip` and an
+empty `ip/`) and refuses to touch a directory that already holds either file.
 
 Save `slip.conf` in a project directory to run `slip build`, `slip check` or `slip inspect`:
 
@@ -416,6 +421,8 @@ slip check --widths-as-errors design.slip # reject width mismatches; allow impli
 slip inspect design.slip                 # ports, widths, signals and instance connections
 slip inspect -f ip.f design.slip          # include external IP
 slip inspect --format=json design.slip   # structured inspection on stdout
+slip inspect --format=dot design.slip     # module hierarchy as a Graphviz digraph
+slip inspect --format=mermaid design.slip # the same hierarchy as a Mermaid flowchart
 ```
 
 `inspect` runs the same whole-design validation as `check` without writing SV.
@@ -427,6 +434,10 @@ JSON includes signal `type` and `bundles`. Scalar logic/bit ranges and omitted
 connection signals are empty strings; custom types and int retain SV type sizes. An intentional
 dangling connection has `signal: "_"`. Diagnostics go to stderr and can independently
 use `--diagnostics=json`.
+
+`--format=dot` and `--format=mermaid` draw the instance hierarchy instead: one node
+per module, dashed nodes for external IP, and edge labels with instance names and
+parameter overrides.
 
 ### Diagnostics
 
@@ -447,6 +458,8 @@ Additional warnings after successful validation are not promoted by `--strict`:
 - `W_LATCH`: incomplete `comb` assignments can infer storage; provide defaults or complete branches.
 - `W_REGEX_UNUSED`: a regex rule connects no ports, including rules shadowed by explicit connections or earlier rules.
 - `W_UNCONNECTED`: an instance port is omitted; use `.port(_)` to mark it intentionally unconnected.
+
+`slip --list-warnings` enumerates the codes above with their descriptions.
 
 Slang analyzes the elaborated RTL for undriven signals and latches, accounting for
 case coverage, bit selects, loops, initialization and instance drivers. These

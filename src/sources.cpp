@@ -19,6 +19,7 @@ std::vector<Word> words(std::string_view source, const std::string& file) {
     auto starts = [&](std::string_view text) { return source.substr(pos, text.size()) == text; };
     while (pos < source.size()) {
         if (std::isspace(static_cast<unsigned char>(source[pos]))) { advance(); continue; }
+        if (starts("\\\r\n")) { advance(); advance(); advance(); continue; }
         if (starts("\\\n")) { advance(); advance(); continue; }
         if (starts("//") || source[pos] == '#') { while (pos < source.size() && source[pos] != '\n') advance(); continue; }
         if (starts("/*")) {
@@ -41,6 +42,7 @@ std::vector<Word> words(std::string_view source, const std::string& file) {
             if (ch == '\\' && quote != '\'') {
                 advance();
                 if (pos == source.size()) throw Error(loc, "E_FILELIST", "trailing backslash");
+                if (source[pos] == '\r' && pos + 1 < source.size() && source[pos + 1] == '\n') { advance(); advance(); continue; }
                 if (source[pos] != '\n') word.text += source[pos];
                 advance(); continue;
             }
@@ -75,6 +77,7 @@ void SourceInputs::filelist(const std::filesystem::path& file) {
     const auto path = std::filesystem::weakly_canonical(file);
     if (active.size() >= 128) throw Error({path.string()}, "E_LIMIT", "filelist nesting limit exceeded");
     if (!active.insert(path).second) throw Error({path.string()}, "E_FILELIST", "circular filelist reference");
+    struct Guard { std::set<std::filesystem::path>& set; std::filesystem::path key; ~Guard() { set.erase(key); } } guard{active, path};
     dependencies.insert(path);
     const auto tokens = words(read_file(path), path.string());
     const auto resolve = [&](std::string_view value) { return std::filesystem::weakly_canonical(path.parent_path() / std::filesystem::path(value)); };
@@ -96,7 +99,7 @@ void SourceInputs::filelist(const std::filesystem::path& file) {
             if (!any) throw Error(token.loc, "E_FILELIST", "missing value after '" + text + "'");
         };
         if (text == "-f" || text == "-F") filelist(resolve(argument()));
-        else if (text.starts_with("-f") && text.size() > 2) filelist(resolve(text.substr(2)));
+        else if ((text.starts_with("-f") || text.starts_with("-F")) && text.size() > 2) filelist(resolve(text.substr(2)));
         else if (text == "-v") append_unique(files, resolve(argument()).string());
         else if (text == "-y") libraries.emplace_back(resolve(argument()), token.loc);
         else if (text.starts_with("+libext+")) {
@@ -118,7 +121,6 @@ void SourceInputs::filelist(const std::filesystem::path& file) {
             throw Error(token.loc, "E_FILELIST", "unsupported filelist option '" + text + "'; remove simulator-only options or put them in the downstream invocation");
         else append_unique(files, resolve(text).string());
     }
-    active.erase(path);
 }
 void SourceInputs::finish_libraries() {
     for (const auto& [directory, loc] : libraries) {

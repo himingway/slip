@@ -143,11 +143,52 @@ async function start(context, output) {
                 return item ? new vscode.Hover(new vscode.MarkdownString(item.contents.value), item.range ? editorRange(item.range) : undefined) : undefined;
             }
         }));
+        const toSymbol = item => {
+            const sym = new vscode.DocumentSymbol(item.name, item.detail ?? '', item.kind - 1, editorRange(item.range), editorRange(item.selectionRange));
+            if (Array.isArray(item.children)) sym.children = item.children.map(toSymbol);
+            return sym;
+        };
         subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
             async provideDocumentSymbols(document, token) {
                 const items = await connection.request('textDocument/documentSymbol', { textDocument: lspDocument(document) }, token);
-                return items.map(item => new vscode.DocumentSymbol(item.name, '', item.kind - 1, editorRange(item.range), editorRange(item.selectionRange)));
+                return items.map(toSymbol);
             }
+        }));
+        subscriptions.push(vscode.languages.registerReferenceProvider(selector, {
+            async provideReferences(document, position, context, token) {
+                const items = await connection.request('textDocument/references', { ...paramsAt(document, position), context }, token);
+                return items.map(item => new vscode.Location(vscode.Uri.parse(item.uri), editorRange(item.range)));
+            }
+        }));
+        subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+            async provideCodeActions(document, range, context, token) {
+                const diagnostics = context.diagnostics.map(d => ({
+                    source: d.source, code: d.code, message: d.message,
+                    range: { start: lspPosition(d.range.start), end: lspPosition(d.range.end) }
+                }));
+                const items = await connection.request('textDocument/codeAction', {
+                    textDocument: lspDocument(document),
+                    range: { start: lspPosition(range.start), end: lspPosition(range.end) },
+                    context: { diagnostics }
+                }, token);
+                const sameDiagnostic = (left, right) => left.code === right.code && left.message === right.message &&
+                    left.range.start.line === right.range.start.line && left.range.start.character === right.range.start.character;
+                return items.map(item => {
+                    const action = new vscode.CodeAction(item.title, vscode.CodeActionKind.QuickFix);
+                    // Group the fix under the VS Code diagnostics the server acted on.
+                    action.diagnostics = context.diagnostics.filter(d => (item.diagnostics ?? []).some(r => sameDiagnostic(d, r)));
+                    if (item.edit?.changes) {
+                        const edit = new vscode.WorkspaceEdit();
+                        for (const [uri, edits] of Object.entries(item.edit.changes)) {
+                            for (const e of edits) edit.replace(vscode.Uri.parse(uri), editorRange(e.range), e.newText);
+                        }
+                        action.edit = edit;
+                    }
+                    return action;
+                });
+            }
+        }, {
+            providedCodeActionKinds: [vscode.CodeActionKind.QuickFix.value]
         }));
         subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(selector, {
             async provideDocumentFormattingEdits(document, options, token) {

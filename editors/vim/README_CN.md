@@ -8,7 +8,7 @@ Vim 与 Neovim 共用一个插件目录，支持：
 - 后台检查、构建，错误和告警写入 quickfix，可跳转到源文件。
 - 自动查找上级 `slip.conf`，支持 profile 和编译信息查看。
 - 当前缓冲区格式化，保留表达式、注释、语句换行和 `defun` 缩进。
-- Neovim 原生 LSP：端口补全、定义跳转、悬停、符号和诊断。
+- Neovim 原生 LSP：端口补全、定义跳转、引用查找、悬停、符号、快速修复和诊断。
 - Vim 安装 `vim-lsp` 后自动注册同一个语言服务器。
 - 可选 UltiSnips 模板：`module`、`seq`、`comb`、`genfor`、`inst`。
 
@@ -37,6 +37,7 @@ require('slip').setup({
   -- profile = 'fpga',
   on_attach = function(_, buffer)
     vim.keymap.set('n', 'gd', vim.lsp.buf.definition, { buffer = buffer })
+    vim.keymap.set('n', 'gr', vim.lsp.buf.references, { buffer = buffer })
     vim.keymap.set('n', 'K', vim.lsp.buf.hover, { buffer = buffer })
   end,
 })
@@ -78,7 +79,12 @@ lazy.nvim 的本地目录配置、完整选项及 Vim LSP 配置见 [英文说�
 格式化遵循当前缓冲区的 `shiftwidth`、`expandtab`，保留文件换行格式，不自动保存。
 任务执行期间继续编辑时会丢弃旧结果；格式化结果仅应用到可见缓冲区。
 LSP 在打开和保存时检查，编辑后清除旧诊断；项目检查读取磁盘文件。
-不完整的实例也能补全端口，包括外部 SV 模块。暂不支持重命名、引用搜索和代码操作。
+不完整的实例也能补全端口，包括外部 SV 模块。**查找引用** 会列出信号声明及其模块内的
+全部驱动和使用（遵循编辑器的"包含声明"选项）。在 `W_IMPLICIT` 诊断上执行
+**代码操作 / 快速修复** 可套用编译器的拼写建议；任意 `W_*` 警告都可在上一行插入
+`// slip: waive CODE -- reason` 进行豁免，请把 `TODO: reason` 替换为理由。
+**跳转定义** 同样适用于 `include` 路径和顶层 `typedef`、`bundle`、`defun` 名称。
+暂不支持重命名。
 
 ## 常用配置
 

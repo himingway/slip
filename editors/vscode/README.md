@@ -2,7 +2,8 @@
 
 Provides syntax highlighting, snippets, compiler diagnostics on open/save,
 instance-port completion (including external SV modules), module/signal
-navigation, signal hover, document symbols and formatting.
+navigation, find-all-references, signal hover, hierarchical document symbols,
+quick fixes and formatting.
 
 Install a Slip compiler and Python 3.10 or newer. Set `slip.compilerPath` to the
 compiler executable, or put `slip` on PATH. Configure `slip.pythonPath` if the
@@ -29,6 +30,14 @@ formatter preserves token text, comments, line breaks within statements and
 `defun` body indentation. It does not rewrite HDL expressions or split compact
 statements. `editor.formatOnSave` works with the standard VS Code setting.
 
+**Go to References** lists the declaration and every driver or use of a signal
+within its module; the editor's "include declaration" option is honoured.
+**Quick Fix** on a `W_IMPLICIT` diagnostic offers the compiler's spelling
+suggestion when one exists, and any `W_*` warning offers to insert
+`// slip: waive CODE -- reason` above the line; replace the `TODO: reason` text
+with your justification. **Go to Definition** also works on `include` paths and
+top-level `typedef`, `bundle` and `defun` names.
+
 Use **Slip: Restart Language Server** after replacing a compiler binary. Settings
 changes restart the server automatically. Compiler/server messages are available
 in the **Slip** output channel.
@@ -51,5 +60,6 @@ indentation settings to these options.
 
 The server uses the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
 with UTF-16 positions and full-document synchronization. It supports initialize,
-shutdown, document open/change/save/close, completion, definition, hover, document
-symbols and formatting. The native compiler itself does not require Python.
+shutdown, document open/change/save/close, completion, definition, hover,
+references, code actions, hierarchical document symbols and formatting. The
+native compiler itself does not require Python.

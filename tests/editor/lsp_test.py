@@ -246,5 +246,117 @@ leaf u { "p_(.*)" => "v_$rename(\\1)" };
                 client.close()
 
 
+    def test_formatter_preserves_multiline_block_comments_and_code_actions(self):
+        source = """module m(a) {
+/*
+    keep indented
+    comment body
+*/
+logic a;
+}
+"""
+        formatted = lsp.format_source(source)
+        self.assertIn('    keep indented\n', formatted)
+        self.assertIn('    comment body\n', formatted)
+        self.assertIn('    logic a;\n', formatted)
+        self.assertEqual(formatted, lsp.format_source(formatted))
+
+        decls = {d['name']: d['kind'] for d in lsp.top_declarations('typedef logic [7:0] byte_t;\nbundle b { logic v; }\ndefun f(x):\n    return x\n')}
+        self.assertEqual(decls, {'byte_t': 'typedef', 'b': 'bundle', 'f': 'defun'})
+
+        server = lsp.Server(str(COMPILER))
+        uri = 'file:///tmp/test_actions.slip'
+        server.documents[uri] = {'text': 'module m {\n    assign y = clkk;\n}\n', 'version': 1, 'path': Path('/tmp/test_actions.slip')}
+        actions = server.code_action(uri, [
+            {
+                'source': 'slip',
+                'code': 'W_IMPLICIT',
+                'message': "implicit signal 'clkk' (did you mean 'clk'?)",
+                'range': {'start': {'line': 1, 'character': 15}, 'end': {'line': 1, 'character': 19}},
+            },
+            {
+                'source': 'slip',
+                'code': 'W_UNDRIVEN',
+                'message': "signal 'x' is undriven",
+                'range': {'start': {'line': 1, 'character': 4}, 'end': {'line': 1, 'character': 5}},
+            },
+        ])
+        titles = [a['title'] for a in actions]
+        self.assertTrue(any('clk' in t for t in titles), titles)
+        self.assertTrue(any('W_IMPLICIT' in t for t in titles), titles)
+        self.assertTrue(any('W_UNDRIVEN' in t for t in titles), titles)
+
+
+    def test_references_hierarchical_symbols_and_include_definition(self):
+        with tempfile.TemporaryDirectory(prefix='slip-editor-refs-') as temporary:
+            root = Path(temporary)
+            included = root/'inc.slip'
+            included.write_text('module leaf(a, y) { logic a, y; assign y = a; }\n')
+            top = root/'top.slip'
+            source = ('include "inc.slip";\n'
+                      'typedef logic [7:0] byte_t;\n'
+                      'module m(a, y) {\n'
+                      '    logic a, y;\n'
+                      '    input byte_t d;\n'
+                      '    leaf u { .a(a), .y(y) };\n'
+                      '}\n')
+            top.write_text(source)
+            client = Client()
+            try:
+                client.request('initialize')
+                uri = top.as_uri()
+                client.send('textDocument/didOpen', {'textDocument': {'uri': uri, 'text': source, 'version': 1}})
+                client.diagnostics(uri, 1)
+
+                def at(needle, skip=0):
+                    return lsp.position_at(source, source.index(needle) + skip)
+
+                def definition(position):
+                    items = client.request('textDocument/definition', {'textDocument': {'uri': uri}, 'position': position})
+                    return [(item['uri'], item['range']['start']['line'], item['range']['start']['character']) for item in items]
+
+                # Include strings, module names, top-level declarations and multi-name
+                # declarations all resolve to the identifier itself.
+                self.assertEqual(definition(at('inc.slip', 2)), [(included.as_uri(), 0, 0)])
+                self.assertEqual(definition(at('leaf u')), [(included.as_uri(), 0, 7)])
+                self.assertEqual(definition(at('byte_t d')), [(uri, 1, 20)])
+                self.assertEqual(definition(at('.a(a)', 3)), [(uri, 3, 10)])
+                self.assertEqual(definition(at('.y(y)', 3)), [(uri, 3, 13)])
+                self.assertEqual(definition({'line': 0, 'character': 2}), [])
+
+                # References list the declaration and every driver/use as UTF-16 ranges;
+                # the "module input" driver sits on the declaration and is omitted by
+                # includeDeclaration=False.
+                def references(position, context):
+                    items = client.request('textDocument/references', {'textDocument': {'uri': uri}, 'position': position, 'context': context})
+                    return [(item['uri'], item['range']['start']['line'], item['range']['start']['character'], item['range']['end']['character']) for item in items]
+
+                self.assertEqual(references(at('logic a, y;', 7), {'includeDeclaration': True}), [(uri, 3, 10, 11), (uri, 5, 16, 17)])
+                self.assertEqual(references(at('logic a, y;', 7), {'includeDeclaration': False}), [(uri, 5, 16, 17)])
+                self.assertEqual(references(at('.a(a)', 3), {'includeDeclaration': False}), [(uri, 5, 16, 17)])
+                self.assertEqual(references({'line': 0, 'character': 0}, {'includeDeclaration': True}), [])
+
+                # Hierarchical symbols point every member at its own declaration line.
+                symbols = client.request('textDocument/documentSymbol', {'textDocument': {'uri': uri}})
+                self.assertEqual([(item['name'], item['kind'], item['range']['start']['line'], item['range']['end']['line']) for item in symbols], [('m', 2, 2, 6)])
+                children = {item['name']: item for item in symbols[0]['children']}
+                self.assertEqual(list(children), ['a', 'y', 'd', 'u'])
+                for name, kind, detail, line, column in (('a', 7, 'input logic', 3, 10), ('y', 7, 'output logic', 3, 13), ('d', 13, 'byte_t', 4, 17), ('u', 19, 'leaf', 5, 9)):
+                    child = children[name]
+                    self.assertEqual((child['kind'], child['detail']), (kind, detail), name)
+                    self.assertEqual((child['range']['start']['line'], child['range']['start']['character'], child['range']['end']['line']), (line, 0, line), name)
+                    self.assertEqual((child['selectionRange']['start']['line'], child['selectionRange']['start']['character'], child['selectionRange']['end']['character']), (line, column, column + len(name)), name)
+
+                # Hover covers instance connections and typed signals without empty fields.
+                hover = client.request('textDocument/hover', {'textDocument': {'uri': uri}, 'position': at('leaf u', 6)})
+                self.assertIn('leaf u { .a(a), .y(y) };', hover['contents']['value'])
+                self.assertIn('Instance of `leaf`', hover['contents']['value'])
+                hover = client.request('textDocument/hover', {'textDocument': {'uri': uri}, 'position': at('logic a, y;', 7)})
+                self.assertEqual(hover['contents']['value'], '```systemverilog\ninput logic a\n```\n1 drivers, 1 uses')
+                self.assertEqual(hover['range'], {'start': {'line': 3, 'character': 10}, 'end': {'line': 3, 'character': 11}})
+            finally:
+                client.close()
+
+
 if __name__ == '__main__':
     unittest.main()

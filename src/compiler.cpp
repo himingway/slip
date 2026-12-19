@@ -5,6 +5,8 @@
 #include <fstream>
 #include <limits>
 #include <regex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace slip {
 namespace {
@@ -1056,14 +1058,38 @@ std::vector<InterfacePort> instantiate(const Instance& instance, const Interface
     for (auto& [name, value] : defaults) { (void)value; resolve(name); }
     auto simplify = [&](const std::string& dimension) {
         std::string text = substitute_sv(dimension, resolved, type_names), result;
-        static const std::regex range(R"(\[([^\[\]]+):([^\[\]]+)\])"); std::size_t prior = 0;
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), range); it != std::sregex_iterator(); ++it) {
-            auto& match = *it; result += text.substr(prior, match.position() - prior);
-            try { result += "[" + std::to_string(backend.constant(match[1].str(), {}, loc)) + ":" + std::to_string(backend.constant(match[2].str(), {}, loc)) + "]"; }
-            catch (const Error&) { result += match.str(); }
-            prior = match.position() + match.length();
+        for (std::size_t i = 0; i < text.size();) {
+            if (text[i] != '[') { result += text[i++]; continue; }
+            std::size_t depth = 0, start = i + 1, j = i;
+            while (j < text.size()) {
+                if (text[j] == '[') ++depth;
+                else if (text[j] == ']' && --depth == 0) break;
+                ++j;
+            }
+            if (j >= text.size()) { result.append(text, i, std::string::npos); break; }
+            std::string_view inside(text.data() + start, j - start);
+            std::size_t colon = std::string_view::npos;
+            unsigned paren = 0, bracket = 0, ternary = 0;
+            for (std::size_t k = 0; k < inside.size(); ++k) {
+                if (inside[k] == '(') ++paren;
+                else if (inside[k] == ')' && paren) --paren;
+                else if (inside[k] == '[') ++bracket;
+                else if (inside[k] == ']' && bracket) --bracket;
+                else if (inside[k] == '?' && !paren && !bracket) ++ternary;
+                else if (inside[k] == ':' && !paren && !bracket) {
+                    if (ternary) --ternary;
+                    else { colon = k; break; }
+                }
+            }
+            if (colon != std::string_view::npos) {
+                try {
+                    result += "[" + std::to_string(backend.constant(trim(inside.substr(0, colon)), {}, loc)) + ":" +
+                              std::to_string(backend.constant(trim(inside.substr(colon + 1)), {}, loc)) + "]";
+                } catch (const Error&) { result.append(text, i, j - i + 1); }
+            } else result.append(text, i, j - i + 1);
+            i = j + 1;
         }
-        result += text.substr(prior); return result;
+        return result;
     };
     auto ports = interface.ports;
     for (auto& port : ports) {
@@ -1074,6 +1100,12 @@ std::vector<InterfacePort> instantiate(const Instance& instance, const Interface
 }
 
 void resolve_instances(Lowered& module, std::map<std::string, Interface>& interfaces, const std::set<std::string>& local_names, Backend& backend, Functions& functions, const Options& options, std::vector<Diagnostic>& warnings) {
+    std::unordered_map<std::string, std::size_t> port_index, signal_index;
+    std::unordered_set<std::string> param_names;
+    for (std::size_t i = 0; i < module.ir.ports.size(); ++i) port_index[module.ir.ports[i].name] = i;
+    for (std::size_t i = 0; i < module.ir.signals.size(); ++i) signal_index[module.ir.signals[i].name] = i;
+    for (const auto& p : module.ir.parameters) param_names.insert(p.name);
+    for (const auto& p : module.ir.localparams) param_names.insert(p.name);
     for (auto& [loc, instance] : module.unresolved) {
         if (backend.interface_names.contains(instance.module) &&
             (!module.ir.native_interfaces.contains(instance.name) || module.ir.native_interfaces.at(instance.name).type != instance.module))
@@ -1205,41 +1237,41 @@ void resolve_instances(Lowered& module, std::map<std::string, Interface>& interf
             }
             if (whole && module.ir.native_interfaces.contains(whole->name))
                 throw Error(expr->loc, "E_INTERFACE", "ordinary port '" + port.name + "' requires a field expression, not a whole interface");
-            if (whole && !std::any_of(module.ir.ports.begin(), module.ir.ports.end(), [&](const auto& p) { return p.name == whole->name; }) &&
-                !std::any_of(module.ir.signals.begin(), module.ir.signals.end(), [&](const auto& p) { return p.name == whole->name; }) &&
-                !std::any_of(module.ir.parameters.begin(), module.ir.parameters.end(), [&](const auto& p) { return p.name == whole->name; }) &&
-                !std::any_of(module.ir.localparams.begin(), module.ir.localparams.end(), [&](const auto& p) { return p.name == whole->name; })) {
+            if (whole && !port_index.contains(whole->name) && !signal_index.contains(whole->name) && !param_names.contains(whole->name)) {
                 IRSignal signal;
                 signal.name = whole->name; signal.declared = false; signal.loc = loc;
                 signal.type_inferred = true;
+                signal_index[signal.name] = module.ir.signals.size();
                 module.ir.signals.push_back(std::move(signal));
             }
             auto targets = storage(expr);
-            auto infer = [&](std::vector<IRSignal>& signals) {
-                for (auto& signal : signals) {
-                    if (whole && whole->name == signal.name) {
-                        if (signal.infer_width && port.typed) {
-                            signal.type = port.type;
-                            signal.width = port.width; signal.array = port.array; signal.infer_width = false;
-                            signal.inferred_from = instance.module + "." + port.name;
-                        }
-                        if (signal.width.empty() && signal.infer_width && signal.type == "logic") { signal.width = port.width; signal.is_signed |= port.is_signed; if (!port.width.empty()) signal.inferred_from = instance.module + "." + port.name; }
-                        if (signal.array.empty() && signal.infer_width) signal.array = port.array;
+            auto infer_one = [&](IRSignal& signal) {
+                if (whole && whole->name == signal.name) {
+                    if (signal.infer_width && port.typed) {
+                        signal.type = port.type;
+                        signal.width = port.width; signal.array = port.array; signal.infer_width = false;
+                        signal.inferred_from = instance.module + "." + port.name;
                     }
-                    if (!signal.direction.empty() && std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return target.name == signal.name; })) {
-                        if ((port.direction == "output" || port.direction == "inout") && signal.direction == "input" && signal.direction_explicit)
-                            throw Error(expr->loc, "E_DIRECTION", "instance " + port.direction + " drives explicit input '" + signal.name + "'");
-                        if (port.direction == "output" && signal.direction == "input") {
-                            signal.direction = "output";
-                        }
-                        if (port.direction == "inout") signal.direction = "inout";
-                    }
+                    if (signal.width.empty() && signal.infer_width && signal.type == "logic") { signal.width = port.width; signal.is_signed |= port.is_signed; if (!port.width.empty()) signal.inferred_from = instance.module + "." + port.name; }
+                    if (signal.array.empty() && signal.infer_width) signal.array = port.array;
+                }
+                if (!signal.direction.empty() && std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return target.name == signal.name; })) {
+                    if ((port.direction == "output" || port.direction == "inout") && signal.direction == "input" && signal.direction_explicit)
+                        throw Error(expr->loc, "E_DIRECTION", "instance " + port.direction + " drives explicit input '" + signal.name + "'");
+                    if (port.direction == "output" && signal.direction == "input") signal.direction = "output";
+                    if (port.direction == "inout") signal.direction = "inout";
                 }
             };
-            infer(module.ir.signals); infer(module.ir.ports);
-            if (port.direction == "output") {
-                if (targets.empty()) throw Error(expr->loc, "E_CONNECTION", "output port requires an assignable connection");
-                for (auto& target : targets) module.drivers.add(target, instance.name + "." + port.name, expr->loc);
+            std::unordered_set<std::string> touched;
+            if (whole) touched.insert(whole->name);
+            for (const auto& target : targets) touched.insert(target.name);
+            for (const auto& name : touched) {
+                if (auto it = signal_index.find(name); it != signal_index.end()) infer_one(module.ir.signals[it->second]);
+                if (auto it = port_index.find(name); it != port_index.end()) infer_one(module.ir.ports[it->second]);
+            }
+            if (port.direction == "output" || port.direction == "inout") {
+                if (targets.empty()) throw Error(expr->loc, "E_CONNECTION", port.direction + " port requires an assignable connection");
+                if (port.direction == "output") for (auto& target : targets) module.drivers.add(target, instance.name + "." + port.name, expr->loc);
             }
         }
         IRInstance resolved{loc, instance.module, instance.name, {}, {}};

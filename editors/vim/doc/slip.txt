@@ -112,13 +112,17 @@ server on User lsp_setup. Configure omnifunc in your vimrc: >
   augroup END
 <
 Then use :LspDefinition, :LspHover, :LspDocumentSymbol or :LspDocumentFormat.
+References and quick fixes use :LspReferences and :LspCodeAction.
 Vim syntax, indentation and compiler/formatter commands also work without LSP.
 
 Diagnostics run on open/save. Edits clear stale diagnostics. Projects are
 checked on disk; save other edited project buffers before checking. Completion
 uses current buffer text and can offer local/external SV ports while an
 instance is incomplete. The server also supports definitions, hover, document
-symbols and formatting. Rename, references and code actions are not supported.
+symbols, references and formatting, plus quick fixes for compiler warnings:
+a spelling suggestion for 'W_IMPLICIT' and a "// slip: waive CODE -- reason"
+comment insertion for any 'W_*' code. Definitions also resolve include paths
+and top-level typedef, bundle and defun names. Rename is not supported.
 
 Optional UltiSnips templates: module, seq, comb, genfor, inst. The genfor snippet
 includes the literal backticks required for compile-time loops.

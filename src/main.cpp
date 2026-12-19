@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <sstream>
 
 namespace {
@@ -20,6 +21,7 @@ std::string json(std::string_view value) {
 void help() {
     std::cout << "Slip 0.2.0 — native C++ HDL compiler\n\n"
                  "Usage: slip build|check|inspect [FILE] [OPTIONS]\n"
+                 "       slip init [DIR]\n"
                  "  --project FILE         Read project settings (default without input: ./slip.conf)\n"
                  "  --profile NAME         Select [profile.NAME] from project settings\n"
                  "  --top NAME             Build and validate one top and its dependencies\n"
@@ -40,9 +42,10 @@ void help() {
                  "  --widths-as-warnings   Keep width mismatches as warnings\n"
                  "  --interface MODULE     Reflect an external module without compiling a design\n"
                  "  --signal MODULE.NAME   Inspect one signal's drivers, uses and inference\n"
-                 "  --format=text|json     Inspection output format (inspect only; default: text)\n"
+                 "  --format=text|json|dot|mermaid  Inspection output format (inspect only; default: text)\n"
                  "  --stdout               Write generated SV to stdout (build only)\n"
                  "  --diagnostics=json     Machine-readable diagnostics on stderr\n"
+                 "  --list-warnings        List all warning codes and descriptions\n"
                  "  --help, --version      Show help or version\n"
                  "FILE may be '-' to read stdin. Explicit input uses project settings only with --project.\n";
 }
@@ -69,7 +72,10 @@ public:
             return;
         }
         std::cerr << loc.file << ':' << loc.line << ':' << loc.column << ": " << severity << " [" << code << "]: " << message << '\n';
-        if (!sources.contains(loc.file)) { std::ifstream stream(loc.file); capture(loc.file, stream); }
+        if (!sources.contains(loc.file)) {
+            if (!loc.file.empty() && loc.file.front() != '<') { std::ifstream stream(loc.file); capture(loc.file, stream); }
+            else sources.emplace(loc.file, std::vector<std::string>{});
+        }
         const auto& lines = sources.at(loc.file);
         if (loc.line > 0 && loc.line <= lines.size()) {
             const auto& line = lines[loc.line - 1];
@@ -236,6 +242,121 @@ void inspect_json(const slip::Result& result) {
     }
     std::cout << "]}\n";
 }
+void list_warnings() {
+    std::cout << "Supported Slip warning codes (configure via --warning CODE=error|warning|off or // slip: waive CODE -- reason):\n"
+                 "  W_IMPLICIT        Implicitly declared port or internal signal\n"
+                 "  W_WIDTH           Assignment or port width mismatch\n"
+                 "  W_LATCH           Inferred latch in combinational block\n"
+                 "  W_UNDRIVEN        Undriven or unassigned variable, net, or port\n"
+                 "  W_UNCONNECTED     Unconnected instance port (use .port(_) if intentional)\n"
+                 "  W_REGEX_UNUSED    Regex port-mapping rule matched no ports\n"
+                 "  W_SEQ_CONVERSION  Blocking assignment in seq reads a prior write\n";
+}
+std::string escape_label(std::string_view text) {
+    std::string out;
+    for (char ch : text) {
+        if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+        else if (ch == '\n' || ch == '\r') out += ' ';
+        else out += ch;
+    }
+    return out;
+}
+void inspect_dot(const slip::Result& result) {
+    std::cout << "digraph slip_hierarchy {\n"
+                 "  rankdir=TB;\n"
+                 "  node [shape=box, fontname=\"monospace\"];\n";
+    std::set<std::string> external;
+    for (const auto& [name, module] : result.inspection) {
+        std::cout << "  " << json(name) << " [label=" << json(name) << ", style=filled, fillcolor=\"#e8f0fe\"];\n";
+        for (const auto& instance : module.instances)
+            if (!result.inspection.contains(instance.module)) external.insert(instance.module);
+    }
+    for (const auto& name : external)
+        std::cout << "  " << json(name) << " [label=" << json(name + " (external)") << ", style=\"filled,dashed\", fillcolor=\"#f5f5f5\"];\n";
+    for (const auto& [name, module] : result.inspection) {
+        for (const auto& instance : module.instances) {
+            std::string label = instance.name;
+            if (!instance.parameters.empty()) {
+                label += " #(";
+                for (std::size_t i = 0; i < instance.parameters.size(); ++i) {
+                    if (i) label += ", ";
+                    label += instance.parameters[i].first + "=" + instance.parameters[i].second;
+                }
+                label += ")";
+            }
+            std::cout << "  " << json(name) << " -> " << json(instance.module) << " [label=" << json(escape_label(label)) << "];\n";
+        }
+    }
+    std::cout << "}\n";
+}
+void inspect_mermaid(const slip::Result& result) {
+    std::cout << "graph TD\n";
+    std::set<std::string> external;
+    for (const auto& [name, module] : result.inspection) {
+        std::cout << "  " << name << "[\"" << escape_label(name) << "\"]\n";
+        for (const auto& instance : module.instances)
+            if (!result.inspection.contains(instance.module)) external.insert(instance.module);
+    }
+    for (const auto& name : external)
+        std::cout << "  " << name << "([\"" << escape_label(name + " (external)") << "\"])\n";
+    for (const auto& [name, module] : result.inspection) {
+        for (const auto& instance : module.instances) {
+            std::string label = instance.name;
+            if (!instance.parameters.empty()) {
+                label += " #(";
+                for (std::size_t i = 0; i < instance.parameters.size(); ++i) {
+                    if (i) label += ", ";
+                    label += instance.parameters[i].first + "=" + instance.parameters[i].second;
+                }
+                label += ")";
+            }
+            std::cout << "  " << name << " -->|\"" << escape_label(label) << "\"| " << instance.module << "\n";
+        }
+    }
+}
+void init_project(const std::filesystem::path& directory) {
+    std::error_code error;
+    const auto conf = directory / "slip.conf";
+    const auto rtl_dir = directory / "rtl";
+    const auto ip_dir = directory / "ip";
+    const auto entry = rtl_dir / "top.slip";
+    if (std::filesystem::exists(conf, error) || std::filesystem::exists(entry, error))
+        throw slip::Error({directory.string()}, "E_IO", "project files already exist in " + directory.string() + "; refusing to overwrite");
+    std::filesystem::create_directories(rtl_dir, error);
+    if (error) throw slip::Error({rtl_dir.string()}, "E_IO", "cannot create directory: " + error.message());
+    std::filesystem::create_directories(ip_dir, error);
+    if (error) throw slip::Error({ip_dir.string()}, "E_IO", "cannot create directory: " + error.message());
+    {
+        std::ofstream stream(conf, std::ios::binary);
+        stream << "entry = rtl/top.slip\n"
+                  "out_dir = build\n"
+                  "top = top\n"
+                  "# ip_dir = ip\n\n"
+                  "[profile.strict]\n"
+                  "strict = true\n"
+                  "warnings_as_errors = true\n";
+        if (!stream) throw slip::Error({conf.string()}, "E_IO", "cannot write slip.conf");
+    }
+    {
+        std::ofstream stream(entry, std::ios::binary);
+        stream << "module top #(param WIDTH = 8) (clk, rst_n, din, dout) {\n"
+                  "    logic clk, rst_n;\n"
+                  "    logic [WIDTH-1:0] din, dout;\n\n"
+                  "    seq (clk, neg: rst_n) {\n"
+                  "        if (!rst_n) {\n"
+                  "            dout = '0;\n"
+                  "        } else {\n"
+                  "            dout = din;\n"
+                  "        }\n"
+                  "    }\n"
+                  "}\n";
+        if (!stream) throw slip::Error({entry.string()}, "E_IO", "cannot write rtl/top.slip");
+    }
+    std::cout << "Initialized Slip project in " << std::filesystem::absolute(directory).lexically_normal().string() << "\n"
+                 "  slip.conf\n"
+                 "  rtl/top.slip\n"
+                 "  ip/\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -247,7 +368,13 @@ int main(int argc, char** argv) {
         std::string command(argv[1]);
         if (command == "--version") { std::cout << "slip, version 0.2.0 (C++)\n"; return 0; }
         if (command == "--help" || command == "-h") { help(); return 0; }
-        if (command != "build" && command != "check" && command != "inspect") throw slip::Error({"<command>"}, "E_USAGE", "expected build, check or inspect");
+        if (command == "--list-warnings") { list_warnings(); return 0; }
+        if (command == "init") {
+            if (argc > 3) throw slip::Error({"<command>"}, "E_USAGE", "init accepts at most one directory argument");
+            init_project(argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::current_path());
+            return 0;
+        }
+        if (command != "build" && command != "check" && command != "inspect") throw slip::Error({"<command>"}, "E_USAGE", "expected build, check, inspect or init");
         slip::Options cli_options;
         std::filesystem::path output = "build";
         std::string file, project_file, profile, signal_query, external_interface;
@@ -294,8 +421,8 @@ int main(int argc, char** argv) {
         if (!signal_query.empty() && command != "inspect") throw slip::Error({"<command>"}, "E_USAGE", "--signal requires inspect");
         if (stdout_output && command != "build") throw slip::Error({"<command>"}, "E_USAGE", "--stdout requires build");
         if (output_option && command != "build") throw slip::Error({"<command>"}, "E_USAGE", "--out-dir requires build");
-        if (format_option && (command != "inspect" || (format != "text" && format != "json")))
-            throw slip::Error({"<command>"}, "E_USAGE", "--format=text|json requires inspect");
+        if (format_option && (command != "inspect" || (format != "text" && format != "json" && format != "dot" && format != "mermaid")))
+            throw slip::Error({"<command>"}, "E_USAGE", "--format=text|json|dot|mermaid requires inspect");
         std::optional<slip::cli::Project> project;
         if (!project_file.empty()) project = slip::cli::read_project(project_file, profile);
         else if (file.empty() || !profile.empty()) {
@@ -366,7 +493,12 @@ int main(int argc, char** argv) {
         if (project) result.dependencies.push_back(std::filesystem::absolute(project->loc.file));
         for (const auto& warning : result.warnings) reporter.diagnostic(warning.loc, warning.code, warning.message, "warning");
         if (command == "check") std::cout << "No errors found.\n";
-        else if (command == "inspect") { if (format == "json") inspect_json(result); else inspect_text(result); }
+        else if (command == "inspect") {
+            if (format == "json") inspect_json(result);
+            else if (format == "dot") inspect_dot(result);
+            else if (format == "mermaid") inspect_mermaid(result);
+            else inspect_text(result);
+        }
         else if (stdout_output) for (const auto& [name, source] : result.modules) { (void)name; std::cout << source; }
         else slip::write_outputs(result, output);
         return 0;

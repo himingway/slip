@@ -94,8 +94,10 @@ std::vector<Token> lex(std::string_view source, const std::string& filename) {
     };
     const std::vector<std::string> operators = {
         "<<<=", ">>>=", "<<=", ">>=", "===", "!==", "<<<", ">>>", "=>", "<=", ">=",
-        "::", "(*", "*)", "+:", "-:", "==", "!=", "<<", ">>", "**", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+        "::", "(*", "*)", "+:", "-:", "~&", "~|", "~^", "^~",
+        "==", "!=", "<<", ">>", "**", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
     };
+    std::size_t last_end = 0;
     while (pos < source.size()) {
         if (std::isspace(static_cast<unsigned char>(source[pos]))) { advance(); continue; }
         if (source.substr(pos, 2) == "//") {
@@ -181,9 +183,10 @@ std::vector<Token> lex(std::string_view source, const std::string& filename) {
         if (tokens.size() >= 1000000) throw Error(start_loc, "E_LIMIT", "source token limit exceeded");
         std::string text(source.substr(start, pos - start));
         if (kind == TokenKind::meta) text = "`" + trim(std::string_view(text).substr(1));
-        if (kind == TokenKind::meta && !tokens.empty() && tokens.back().kind == TokenKind::name &&
+        if (kind == TokenKind::meta && start == last_end && !tokens.empty() && tokens.back().kind == TokenKind::name &&
             !keywords.contains(tokens.back().text)) tokens.back().text += text;
         else tokens.push_back({kind, std::move(text), start_loc});
+        last_end = pos;
     }
     tokens.push_back({TokenKind::end, "", loc});
     return tokens;
@@ -194,7 +197,7 @@ int precedence(std::string_view op) {
     if (op == "||") return 2;
     if (op == "&&") return 3;
     if (op == "|") return 4;
-    if (op == "^") return 5;
+    if (op == "^" || op == "~^" || op == "^~") return 5;
     if (op == "&") return 6;
     if (op == "==" || op == "!=" || op == "===" || op == "!==") return 7;
     if (op == "<" || op == ">" || op == "<=" || op == ">=" || op == "inside") return 8;
@@ -258,7 +261,8 @@ class Parser {
         auto tok = take();
         if (tok.kind == TokenKind::name) while (eat("::")) tok.text += "::" + member_name().text;
         if (tok.text == "+" || tok.text == "-" || tok.text == "!" || tok.text == "~" ||
-            tok.text == "&" || tok.text == "|" || tok.text == "^")
+            tok.text == "&" || tok.text == "|" || tok.text == "^" ||
+            tok.text == "~&" || tok.text == "~|" || tok.text == "~^" || tok.text == "^~")
             return expression(tok.loc, Unary{tok.text, expr(13)});
         if (tok.text == "(") { auto value = expr(); expect(")"); return expression(tok.loc, Paren{value}); }
         if (tok.text == "{") {
@@ -311,7 +315,7 @@ class Parser {
             expect("param"); const bool type = eat("type"); auto tok = name(); expect("="); return {tok.text, type ? type_value() : expr(), type};
         }
         expect("."); auto tok = name(); expect("(");
-        const bool type = peek().text == "logic" || peek().text == "bit" || peek().text == "int";
+        const bool type = peek().text == "logic" || peek().text == "bit" || peek().text == "int" || peek().text == "signed";
         auto value = type ? type_value() : expr(); expect(")"); return {tok.text, value, type};
     }
     std::vector<NamedValue> attributes() {
@@ -363,7 +367,10 @@ class Parser {
         if (peek().text == "[") value.width = width();
         value.name = name().text;
         while (eat("[")) {
-            auto first = expr(); expect(":"); auto last = expr(); expect("]");
+            auto first = expr(); ExprPtr last;
+            if (eat(":")) last = expr();
+            else { last = expression(first->loc, Binary{"-", first, expression(first->loc, Literal{"1"})}); first = expression(first->loc, Literal{"0"}); }
+            expect("]");
             if (!value.array_first) { value.array_first = first; value.array_last = last; }
             else value.dimensions.emplace_back(first, last);
         }
@@ -442,6 +449,7 @@ class Parser {
             if (use.native && eat("{")) {
                 if (!eat("}")) {
                     do {
+                        if (peek().text == "}") break;
                         expect("."); Connection connection; connection.port = member_name().text;
                         if (eat("(")) { connection.value = expr(); expect(")"); }
                         use.connections.push_back(std::move(connection));
@@ -477,7 +485,8 @@ class Parser {
             bool meta = take().text == "`if";
             expect("("); auto condition = expr(); expect(")");
             auto yes = meta ? block() : branch(); Body no;
-            if (eat(meta ? "`else" : "else")) no = meta ? block() : branch();
+            if (eat(meta ? "`else" : "else"))
+                no = meta ? (peek().text == "`if" ? Body{statement()} : block()) : branch();
             return {start.loc, If{condition, std::move(yes), std::move(no), meta}};
         }
         if (peek().text == "for" || peek().text == "`for") {
@@ -556,7 +565,10 @@ class Parser {
             const auto identifier = name(); copy.name = identifier.text;
             copy.array_first = {}; copy.array_last = {}; copy.dimensions.clear();
             while (eat("[")) {
-                auto first = expr(); expect(":"); auto last = expr(); expect("]");
+                auto first = expr(); ExprPtr last;
+                if (eat(":")) last = expr();
+                else { last = expression(first->loc, Binary{"-", first, expression(first->loc, Literal{"1"})}); first = expression(first->loc, Literal{"0"}); }
+                expect("]");
                 if (!copy.array_first) { copy.array_first = first; copy.array_last = last; }
                 else copy.dimensions.emplace_back(first, last);
             }
@@ -647,8 +659,10 @@ public:
                 expect(":");
                 function_context = true;
                 while (peek().kind != TokenKind::end && peek().loc.column > tok.loc.column) {
+                    const auto ret_loc = peek().loc;
                     expect("return"); auto value = expr(); eat(";");
-                    if (!function.result) function.result = value;
+                    if (function.result) throw Error(ret_loc, "E_FUNCTION", "defun supports a single return statement");
+                    function.result = value;
                 }
                 function_context = false;
                 if (!function.result) throw Error(tok.loc, "E_FUNCTION", "function has no return statement");

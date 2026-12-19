@@ -122,3 +122,57 @@ module m(a, b, y, z) {
     test::contains(sv, "logic mem [0:3];");
     test::rejected("module m(a, j, y) { logic a, y; input int j; comb { for (int i = 0; i < 4; j++) { y = a; } } }", "E_PARSE", "step variable");
 }
+
+TEST_CASE(lexer_meta_token_requires_adjacency_and_supports_else_if) {
+    auto unit = slip::parse("module m { `if (1) { logic a; } `else `if (0) { logic b; } `else { logic c; } }");
+    CHECK(unit.modules.size() == 1);
+    const auto& outer = std::get<slip::If>(unit.modules[0].body[0].node);
+    CHECK(outer.meta);
+    CHECK(outer.no.size() == 1);
+    const auto& chained = std::get<slip::If>(outer.no[0].node);
+    CHECK(chained.meta);
+    CHECK(chained.no.size() == 1);
+
+    auto expr = slip::parse_expression("a + `i");
+    CHECK(shape(expr) == "+(a,i)");
+}
+
+TEST_CASE(xnor_and_unary_reduction_operators_parse_and_roundtrip) {
+    tree("a~^b", "~^(a,b)");
+    tree("a^~b", "^~(a,b)");
+    tree("~&a", "~&(a)");
+    tree("~|a", "~|(a)");
+    tree("~^a", "~^(a)");
+    tree("^~a", "^~(a)");
+}
+
+TEST_CASE(unpacked_size_array_and_signed_type_param_and_duplicate_return) {
+    auto unit = slip::parse(R"(
+module sub #(param type T = logic [7:0])(a) { input T a; }
+module m(a) {
+    input logic [7:0] a;
+    logic [7:0] mem [4];
+    sub #(.T(signed [7:0])) u { .a };
+}
+)");
+    CHECK(unit.modules.size() == 2);
+    const auto& decl = std::get<slip::SignalDecl>(unit.modules[1].body[1].node);
+    // The first unpacked dimension lands in array_first/array_last; only
+    // additional dimensions go into `dimensions`.
+    CHECK(decl.dimensions.empty());
+    CHECK(decl.array_first && decl.array_last);
+    CHECK(slip::to_sv(decl.array_first) == "0");
+    CHECK(slip::to_sv(decl.array_last) == "4 - 1");
+    const auto& multi = slip::parse("module m2 { logic mem [4][2]; }");
+    const auto& decl2 = std::get<slip::SignalDecl>(multi.modules[0].body[0].node);
+    CHECK(decl2.dimensions.size() == 1);
+    CHECK(slip::to_sv(decl2.dimensions[0].first) == "0");
+    CHECK(slip::to_sv(decl2.dimensions[0].second) == "2 - 1");
+    const auto& inst = std::get<slip::Instance>(unit.modules[1].body[2].node);
+    CHECK(inst.parameters.size() == 1);
+    CHECK(slip::to_sv(inst.parameters[0].value) == "signed [7:0]");
+
+    test::error([] {
+        slip::parse("defun bad(s):\n    return s\n    return s\n");
+    }, "E_FUNCTION", "single return");
+}

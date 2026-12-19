@@ -110,6 +110,60 @@ def token_range(source: str, token: Token) -> dict:
     return {"start": position_at(source, token.start), "end": position_at(source, token.end)}
 
 
+def location_offset(source: str, location: dict) -> int | None:
+    """Convert a compiler 1-based line / UTF-8 byte column to a source offset."""
+    lines = source.splitlines(keepends=True)
+    row = max(0, int(location.get("line", 1)) - 1)
+    if row >= len(lines):
+        return None
+    col = max(0, int(location.get("column", 1)) - 1)
+    prefix = lines[row].encode("utf-8")[:col].decode("utf-8", errors="ignore")
+    return sum(len(item) for item in lines[:row]) + len(prefix)
+
+
+def snap_to_identifier(source: str, offset: int, name: str) -> int:
+    """Move a compiler location onto the whole-word `name` in the same line.
+
+    Compiler columns can point at a statement start or keyword rather than at
+    the identifier itself, so search from the reported column first and then
+    from the line start; an identifier-free line keeps the original offset."""
+    line_start = source.rfind("\n", 0, offset) + 1
+    line_end = source.find("\n", offset)
+    line_end = len(source) if line_end < 0 else line_end
+    pattern = re.compile(rf"\b{re.escape(name)}\b")
+    match = pattern.search(source, offset, line_end) or pattern.search(source, line_start, min(offset, line_end))
+    return match.start() if match else offset
+
+
+def symbol_ranges(source: str, offset: int, name: str) -> tuple[dict, dict]:
+    """Return (line range, name token range) for a declaration reported at `offset`."""
+    line_start = source.rfind("\n", 0, offset) + 1
+    line_end = source.find("\n", offset)
+    line_end = len(source) if line_end < 0 else line_end
+    while line_end > line_start and source[line_end - 1] in "\r\n":
+        line_end -= 1
+    start = min(snap_to_identifier(source, offset, name), line_end)
+    return ({"start": position_at(source, line_start), "end": position_at(source, line_end)},
+            {"start": position_at(source, start), "end": position_at(source, start + len(name))})
+
+
+def symbol_child(source: str, name: str, detail: str, kind: int, location: dict | None,
+                 fallback: dict, selection: dict, search_span: tuple[int, int]) -> dict:
+    """Build one hierarchical DocumentSymbol child for a module member.
+
+    Ranges come from the compiler location when available; parameters carry no
+    location, so their first whole-word occurrence inside `search_span` (the
+    module header) is used. Anything unresolvable falls back to the module."""
+    offset = location_offset(source, location) if location else None
+    if offset is None:
+        match = re.search(rf"\b{re.escape(name)}\b", source[search_span[0]:search_span[1]])
+        offset = search_span[0] + match.start() if match else None
+    full, selected = fallback, selection
+    if offset is not None:
+        full, selected = symbol_ranges(source, offset, name)
+    return {"name": name, "detail": detail, "kind": kind, "range": full, "selectionRange": selected}
+
+
 def file_path(uri: str) -> Path | None:
     parsed = urlparse(uri)
     if parsed.scheme != "file":
@@ -130,7 +184,7 @@ def format_source(source: str, tab_size: int = 4, spaces: bool = True) -> str:
     for token in tokens:
         first = source.count("\n", 0, token.start)
         last = source.count("\n", 0, token.end)
-        if token.kind == "string" and first != last:
+        if token.kind in {"string", "comment"} and first != last:
             literal_lines.update(range(first + 1, last + 1))
         if token.kind not in {"string", "comment"}:
             by_line.setdefault(first, []).append(token)
@@ -207,6 +261,32 @@ def module_index(source: str) -> list[dict]:
                 end = item.end
                 break
         result.append({"name": name.text, "ports": ports, "token": name, "start": token.start, "end": end})
+    return result
+
+
+def top_declarations(source: str) -> list[dict]:
+    tokens = [token for token in scan(source) if token.kind != "comment"]
+    result = []
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.text == "{":
+            depth += 1
+            continue
+        if token.text == "}":
+            depth = max(0, depth - 1)
+            continue
+        if depth != 0 or index + 1 >= len(tokens):
+            continue
+        if token.text in {"bundle", "defun"} and tokens[index + 1].kind == "name":
+            name = tokens[index + 1]
+            result.append({"kind": token.text, "name": name.text, "token": name})
+        elif token.text == "typedef":
+            end = index + 1
+            while end < len(tokens) and tokens[end].text != ";":
+                end += 1
+            if end > index + 1 and tokens[end - 1].kind == "name":
+                name = tokens[end - 1]
+                result.append({"kind": "typedef", "name": name.text, "token": name})
     return result
 
 
@@ -440,7 +520,16 @@ class Server:
     def definition(self, uri: str, position: dict) -> list[dict]:
         text = self.documents[uri]["text"]
         offset = offset_at(text, position)
-        word = next((token.text for token in scan(text) if token.start <= offset <= token.end and token.kind == "name"), "")
+        tokens = scan(text)
+        for index, token in enumerate(tokens):
+            if token.kind == "string" and token.start <= offset <= token.end and index > 0 and tokens[index - 1].text == "include":
+                try:
+                    target_path = (file_path(uri).parent / json.loads(token.text)).resolve()
+                    if target_path.is_file():
+                        return [{"uri": target_path.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}}]
+                except (ValueError, OSError, AttributeError):
+                    pass
+        word = next((token.text for token in tokens if token.start <= offset <= token.end and token.kind == "name"), "")
         if not word:
             return []
         path, config, key = self.context(uri)
@@ -460,11 +549,15 @@ class Server:
                         start = sum(map(len, lines[:line]))
                         column_text = (lines[line] if line < len(lines) else "").encode("utf-8")[:max(0, loc["column"] - 1)].decode("utf-8", errors="ignore")
                         start += len(column_text)
+                        start = snap_to_identifier(source, start, word)
                         return [{"uri": destination, "range": token_range(source, Token(word, start, start + len(word)))}]
         for destination, source in self.sources(uri).items():
             for module in module_index(source):
                 if module["name"] == word:
                     return [{"uri": destination, "range": token_range(source, module["token"])}]
+            for decl in top_declarations(source):
+                if decl["name"] == word:
+                    return [{"uri": destination, "range": token_range(source, decl["token"])}]
         return []
 
     def hover(self, uri: str, position: dict):
@@ -478,17 +571,185 @@ class Server:
         with self.state_lock:
             modules = self.cache.get(key, {}).get("modules", [])
         for module in modules:
+            if module["name"] == current:
+                for signal in [*module.get("ports", []), *module.get("signals", [])]:
+                    if signal["name"] == word.text:
+                        declaration = " ".join(str(signal[field]) for field in ("direction", "type", "width", "name", "array") if signal.get(field))
+                        notes = []
+                        if signal.get("inferred_from"):
+                            notes.append("Inferred from " + signal["inferred_from"])
+                        notes.append(f"{len(signal.get('drivers', []))} drivers, {len(signal.get('uses', []))} uses")
+                        return {"contents": {"kind": "markdown", "value": "```systemverilog\n" + declaration + "\n```\n" + "\n\n".join(notes)}, "range": token_range(source, word)}
+                for param in module.get("parameters", []):
+                    if param["name"] == word.text:
+                        prefix = "parameter type " if param.get("is_type") else "parameter "
+                        decl = f"{prefix}{param['name']} = {param['value']}"
+                        note = "Fixed by compile-time expansion" if param.get("frozen") else "Module parameter"
+                        return {"contents": {"kind": "markdown", "value": f"```systemverilog\n{decl}\n```\n{note}"}, "range": token_range(source, word)}
+                for bundle in module.get("bundles", []):
+                    if bundle["name"] == word.text:
+                        fields = ", ".join(bundle.get("fields", []))
+                        return {"contents": {"kind": "markdown", "value": f"```slip\nbundle {bundle['schema']} {bundle['name']}\n```\nFields: {fields}"}, "range": token_range(source, word)}
+                for iface in module.get("interfaces", []):
+                    if iface["name"] == word.text:
+                        mp = f".{iface['modport']}" if iface.get("modport") else ""
+                        arr = f" {iface['array']}" if iface.get("array") else ""
+                        kind = "port" if iface.get("port") else "instance"
+                        return {"contents": {"kind": "markdown", "value": f"```systemverilog\ninterface {iface['type']}{mp} {iface['name']}{arr}\n```\nNative interface {kind}"}, "range": token_range(source, word)}
+                for inst in module.get("instances", []):
+                    if inst["name"] == word.text:
+                        params = ", ".join(f"{p['name']}={p['value']}" for p in inst.get("parameters", []))
+                        connections = ", ".join(f".{c['port']}({c['signal']})" for c in inst.get("connections", [])
+                                                if c.get("signal") and c["signal"] != "_")
+                        omitted = sum(1 for c in inst.get("connections", []) if not c.get("signal"))
+                        header = inst["module"] + (f" #({params})" if params else "") + f" {inst['name']} {{" + (f" {connections} " if connections else "") + "};"
+                        notes = [f"Instance of `{inst['module']}`"]
+                        if omitted:
+                            notes.append(f"{omitted} unconnected port(s)")
+                        return {"contents": {"kind": "markdown", "value": "```slip\n" + header + "\n```\n" + "\n\n".join(notes)}, "range": token_range(source, word)}
+            if module["name"] == word.text:
+                ports = ", ".join(p["name"] for p in module.get("ports", []))
+                params = ", ".join(f"{p['name']}={p['value']}" for p in module.get("parameters", []))
+                sig = f"module {module['name']}" + (f" #({params})" if params else "") + f" ({ports})"
+                return {"contents": {"kind": "markdown", "value": f"```slip\n{sig}\n```"}, "range": token_range(source, word)}
+        return None
+
+    def references(self, uri: str, position: dict, include_declaration: bool = True) -> list[dict]:
+        text = self.documents[uri]["text"]
+        offset = offset_at(text, position)
+        word = next((token.text for token in scan(text) if token.start <= offset <= token.end and token.kind == "name"), "")
+        if not word:
+            return []
+        path, config, key = self.context(uri)
+        cwd = config.parent if config else path.parent
+        current = next((m["name"] for m in module_index(text) if m["start"] <= offset <= m["end"]), None)
+        with self.state_lock:
+            modules = self.cache.get(key, {}).get("modules", [])
+        all_sources = self.sources(uri)
+        locations = []
+        seen = set()
+        name_units = len(word.encode("utf-16-le")) // 2
+
+        def locate(loc: dict) -> tuple[str, int, int]:
+            """Resolve a compiler location to (document uri, 0-based line, UTF-16 column)."""
+            dest = uri if loc["file"].startswith("<") else (cwd / loc["file"]).resolve().as_uri()
+            src = all_sources.get(dest, text if dest == uri else "")
+            offset = location_offset(src, loc)
+            if offset is None:
+                return dest, -1, 0
+            offset = snap_to_identifier(src, offset, word)
+            position = position_at(src, offset)
+            return dest, position["line"], position["character"]
+
+        def add_loc(loc: dict):
+            item_key = locate(loc)
+            if item_key[1] < 0 or item_key in seen:
+                return
+            seen.add(item_key)
+            locations.append({
+                "uri": item_key[0],
+                "range": {
+                    "start": {"line": item_key[1], "character": item_key[2]},
+                    "end": {"line": item_key[1], "character": item_key[2] + name_units},
+                },
+            })
+
+        for module in modules:
             if module["name"] != current:
                 continue
             for signal in [*module.get("ports", []), *module.get("signals", [])]:
-                if signal["name"] == word.text:
-                    declaration = " ".join(str(signal.get(field, "")) for field in ("direction", "type", "width", "name", "array")).strip()
-                    notes = []
-                    if signal.get("inferred_from"):
-                        notes.append("Inferred from " + signal["inferred_from"])
-                    notes.append(f"{len(signal.get('drivers', []))} drivers, {len(signal.get('uses', []))} uses")
-                    return {"contents": {"kind": "markdown", "value": "```systemverilog\n" + declaration + "\n```\n" + "\n\n".join(notes)}, "range": token_range(source, word)}
-        return None
+                if signal["name"] != word:
+                    continue
+                declaration = locate(signal["location"]) if signal.get("location") else None
+                if include_declaration and declaration and declaration[1] >= 0:
+                    add_loc(signal["location"])
+                for ref in [*signal.get("drivers", []), *signal.get("uses", [])]:
+                    if not ref.get("location"):
+                        continue
+                    # Port drivers such as "module input" sit on the declaration itself.
+                    if not include_declaration and declaration and locate(ref["location"]) == declaration:
+                        continue
+                    add_loc(ref["location"])
+        return locations
+
+    def code_action(self, uri: str, diagnostics: list[dict]) -> list[dict]:
+        source = self.documents.get(uri, {}).get("text", "")
+        lines = source.splitlines()
+        actions = []
+        for diag in diagnostics:
+            if diag.get("source") != "slip":
+                continue
+            code = str(diag.get("code", ""))
+            message = str(diag.get("message", ""))
+            rng = diag.get("range", {})
+            start = rng.get("start", {"line": 0, "character": 0})
+            line_idx = max(0, int(start.get("line", 0)))
+            line_text = lines[line_idx] if line_idx < len(lines) else ""
+            indent = line_text[:len(line_text) - len(line_text.lstrip())]
+            if code == "W_IMPLICIT":
+                match = re.search(r"implicit (?:signal|port) '([^']+)'.*did you mean '([^']+)'\?", message)
+                if match:
+                    typo, suggestion = match.group(1), match.group(2)
+                    col = int(start.get("character", 0))
+                    typo_units = len(typo.encode("utf-16-le")) // 2
+                    actions.append({
+                        "title": f"Replace '{typo}' with '{suggestion}'",
+                        "kind": "quickfix",
+                        "diagnostics": [diag],
+                        "edit": {"changes": {uri: [{"range": {"start": {"line": line_idx, "character": col},
+                                                              "end": {"line": line_idx, "character": col + typo_units}},
+                                                    "newText": suggestion}]}},
+                    })
+            if code.startswith("W_"):
+                actions.append({
+                    "title": f"Waive {code} on this line",
+                    "kind": "quickfix",
+                    "diagnostics": [diag],
+                    "edit": {"changes": {uri: [{"range": {"start": {"line": line_idx, "character": 0},
+                                                          "end": {"line": line_idx, "character": 0}},
+                                                "newText": f"{indent}// slip: waive {code} -- TODO: reason\n"}]}},
+                })
+        return actions
+
+    def document_symbols(self, uri: str) -> list[dict]:
+        source = self.documents[uri]["text"]
+        _, _, key = self.context(uri)
+        with self.state_lock:
+            cached = {m["name"]: m for m in self.cache.get(key, {}).get("modules", [])}
+        symbols = []
+        for module in module_index(source):
+            mod_range = {"start": position_at(source, module["start"]), "end": position_at(source, module["end"])}
+            entry = {
+                "name": module["name"],
+                "kind": 2,
+                "range": mod_range,
+                "selectionRange": token_range(source, module["token"]),
+            }
+            info = cached.get(module["name"])
+            if info:
+                children = []
+                header_start = module["token"].end
+                header_end = source.find("{", header_start)
+                header_end = module["end"] if header_end < 0 else header_end
+                header = (header_start, header_end)
+                for param in info.get("parameters", []):
+                    children.append(symbol_child(source, param["name"], str(param.get("value", "")), 14, None,
+                                                 mod_range, entry["selectionRange"], header))
+                for port in info.get("ports", []):
+                    detail = " ".join(str(port[f]) for f in ("direction", "type", "width") if port.get(f))
+                    children.append(symbol_child(source, port["name"], detail, 7, port.get("location"),
+                                                 mod_range, entry["selectionRange"], header))
+                for signal in info.get("signals", []):
+                    detail = " ".join(str(signal[f]) for f in ("type", "width", "array") if signal.get(f))
+                    children.append(symbol_child(source, signal["name"], detail, 13, signal.get("location"),
+                                                 mod_range, entry["selectionRange"], header))
+                for inst in info.get("instances", []):
+                    children.append(symbol_child(source, inst["name"], inst["module"], 19, inst.get("location"),
+                                                 mod_range, entry["selectionRange"], header))
+                if children:
+                    entry["children"] = children
+            symbols.append(entry)
+        return symbols
 
     def dispatch(self, method: str, params: dict):
         if method == "initialize":
@@ -500,6 +761,7 @@ class Server:
             self.initialized = True
             return {"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": True, "change": 1, "save": {"includeText": True}},
                                      "completionProvider": {"triggerCharacters": ["."]}, "definitionProvider": True, "hoverProvider": True,
+                                     "referencesProvider": True, "codeActionProvider": True,
                                      "documentSymbolProvider": True, "documentFormattingProvider": True},
                     "serverInfo": {"name": "slip-lsp", "version": "0.1.0"}}
         if method == "shutdown":
@@ -548,10 +810,14 @@ class Server:
             return self.definition(uri, params["position"])
         if method == "textDocument/hover":
             return self.hover(uri, params["position"])
+        if method == "textDocument/references":
+            include_decl = bool((params.get("context") or {}).get("includeDeclaration", True))
+            return self.references(uri, params["position"], include_decl)
+        if method == "textDocument/codeAction":
+            diags = (params.get("context") or {}).get("diagnostics", [])
+            return self.code_action(uri, diags)
         if method == "textDocument/documentSymbol":
-            source = self.documents[uri]["text"]
-            return [{"name": module["name"], "kind": 2, "range": {"start": position_at(source, module["start"]), "end": position_at(source, module["end"])},
-                     "selectionRange": token_range(source, module["token"])} for module in module_index(source)]
+            return self.document_symbols(uri)
         if method == "textDocument/formatting":
             source = self.documents[uri]["text"]
             options = params.get("options", {})

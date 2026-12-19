@@ -99,9 +99,10 @@ function! s:saved(context) abort
     if getbufvar(info.bufnr, '&buftype') !=# ''
       continue
     endif
-    let name = fnamemodify(info.name, ':p')
+    let name = substitute(fnamemodify(info.name, ':p'), '\\', '/', 'g')
+    let root = substitute(a:context.root, '\\', '/', 'g')
     let in_project = !empty(a:context.project) &&
-          \ stridx(name, a:context.root . '/') == 0
+          \ stridx(name, root . '/') == 0
     if info.bufnr == bufnr('%') || in_project
       call s:message('Save modified project buffers first: ' . info.name, 1)
       return 0
